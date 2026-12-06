@@ -26,13 +26,27 @@ import platform
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
 import memory_core
+
+
+def __getattr__(name: str) -> Any:
+    if name == "urllib":
+        import urllib.error
+        import urllib.request
+
+        mod = sys.modules["urllib"]
+        globals()["urllib"] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _urllib() -> Any:
+    mod = globals().get("urllib")
+    return mod if mod is not None else __getattr__("urllib")
 
 # Seeded from the per-host module the build generates into core/. Two processes
 # in this pipeline never call init() — mcp_server.py, and the detached
@@ -549,7 +563,8 @@ def error_kind(exc: BaseException | str) -> str:
         return "bad-request"
     if isinstance(exc, str):
         return "other"
-    if isinstance(exc, urllib.error.URLError):
+    urllib_error = sys.modules.get("urllib.error")
+    if urllib_error is not None and isinstance(exc, urllib_error.URLError):
         return "network"
     return type(exc).__name__
 
@@ -773,12 +788,13 @@ def _release_claim(claim: Path, remaining: list[dict[str, Any]]) -> None:
 
 def _resolve_email(key: str) -> str:
     """Trade the API key for the account email so events join other Mem0 surfaces."""
+    urllib_mod = _urllib()
     url = os.environ.get("MEM0_API_URL", memory_core.DEFAULT_API_URL).rstrip("/") + "/v1/ping/"
-    request = urllib.request.Request(
+    request = urllib_mod.request.Request(
         url, headers={"Authorization": f"Token {key}", "Content-Type": "application/json"}
     )
     try:
-        with urllib.request.urlopen(request, timeout=SEND_TIMEOUT) as response:
+        with urllib_mod.request.urlopen(request, timeout=SEND_TIMEOUT) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except Exception:
         return ""
@@ -787,13 +803,14 @@ def _resolve_email(key: str) -> str:
 
 
 def _post(payload: dict[str, Any], url: str) -> bool:
-    request = urllib.request.Request(
+    urllib_mod = _urllib()
+    request = urllib_mod.request.Request(
         url,
         data=json.dumps(payload, default=str).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=SEND_TIMEOUT):
+        with urllib_mod.request.urlopen(request, timeout=SEND_TIMEOUT):
             return True
     except Exception:
         return False

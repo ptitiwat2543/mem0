@@ -43,9 +43,14 @@ _core_dir: Path = Path(__file__).resolve().parent
 
 def read_hook_input() -> dict:
     try:
-        value = json.load(sys.stdin)
+        buffer = getattr(sys.stdin, "buffer", None)
+        if buffer is not None:
+            raw = buffer.read().decode("utf-8", errors="replace")
+            value = json.loads(raw) if raw.strip() else {}
+        else:
+            value = json.load(sys.stdin)
         return value if isinstance(value, dict) else {}
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
         return {}
 
 

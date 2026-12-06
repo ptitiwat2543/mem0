@@ -18,15 +18,29 @@ import sqlite3
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 import telemetry
+
+
+def __getattr__(name: str) -> Any:
+    if name == "urllib":
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        mod = sys.modules["urllib"]
+        globals()["urllib"] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _urllib() -> Any:
+    mod = globals().get("urllib")
+    return mod if mod is not None else __getattr__("urllib")
 
 DEFAULT_API_URL = "https://api.mem0.ai"
 PLUGIN_VERSION = "0.3.3"
@@ -165,6 +179,39 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _escape_surrogates(text: str) -> str:
+    if not _SURROGATE_RE.search(text):
+        return text
+    return _SURROGATE_RE.sub(lambda match: f"\\u{ord(match.group(0)):04x}", text)
+
+
+def _sanitize_utf8_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _escape_surrogates(value)
+    if isinstance(value, dict):
+        return {
+            _sanitize_utf8_value(key): _sanitize_utf8_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_utf8_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_utf8_value(item) for item in value)
+    return value
+
+
+def _dumps_utf8_json(value: Any, *, sort_keys: bool = False) -> str:
+    serialized = json.dumps(value, ensure_ascii=False, sort_keys=sort_keys)
+    if not _SURROGATE_RE.search(serialized):
+        return serialized
+    return json.dumps(
+        _sanitize_utf8_value(value), ensure_ascii=False, sort_keys=sort_keys
+    )
+
+
 def redact(value: Any) -> str:
     text = (
         value
@@ -176,7 +223,7 @@ def redact(value: Any) -> str:
             text = pattern.sub(r"\1[REDACTED]", text)
         else:
             text = pattern.sub("[REDACTED]", text)
-    return text
+    return _escape_surrogates(text)
 
 
 def bounded(value: Any, limit: int) -> str:
@@ -186,8 +233,36 @@ def bounded(value: Any, limit: int) -> str:
     return text[:limit] + f"\n...[truncated {len(text) - limit} chars]"
 
 
-def _git(cwd: str, *args: str) -> str:
-    extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
+_GIT_ENV_OVERRIDES = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+    }
+)
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
+_GIT_INCLUDE_RE = re.compile(rb"^\s*\[include(?:if)?[\s.\]]", re.IGNORECASE | re.MULTILINE)
+_GIT_UNQUOTED_SECTION_RE = re.compile(r"^\[([A-Za-z0-9-]+)(?:\.([^\]]+))?\]$")
+_MAX_GIT_META_BYTES = 4 * 1024 * 1024
+_MAX_SYMREF_DEPTH = 5
+
+
+def _git_checked(cwd: str, *args: str) -> tuple[bool, int, str]:
+    extra = (
+        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        if sys.platform == "win32"
+        else {}
+    )
     try:
         result = subprocess.run(
             ["git", "-C", cwd, *args],
@@ -198,8 +273,568 @@ def _git(cwd: str, *args: str) -> str:
             **extra,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return result.stdout.strip() if result.returncode == 0 else ""
+        return False, -1, ""
+    return True, result.returncode, result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _git(cwd: str, *args: str) -> str:
+    ok, rc, out = _git_checked(cwd, *args)
+    return out if ok and rc == 0 else ""
+
+
+_DEFAULT_GIT = _git
+
+
+def _read_bounded_bytes(file_path: str) -> tuple[bool, bytes | None]:
+    """Return (ok, raw_bytes_or_None_if_missing); ok=False on unreadable or oversized files."""
+    try:
+        st = os.stat(file_path)
+    except FileNotFoundError:
+        return True, None
+    except OSError:
+        return False, None
+    if st.st_size > _MAX_GIT_META_BYTES:
+        return False, None
+    try:
+        with open(file_path, "rb") as handle:
+            raw = handle.read(_MAX_GIT_META_BYTES + 1)
+    except FileNotFoundError:
+        return True, None
+    except OSError:
+        return False, None
+    if len(raw) > _MAX_GIT_META_BYTES:
+        return False, None
+    return True, raw
+
+
+def _resolve_common_dir(git_dir: str) -> str | None:
+    commondir_path = os.path.join(git_dir, "commondir")
+    ok, raw = _read_bounded_bytes(commondir_path)
+    if not ok:
+        return None
+    if raw is None:
+        return git_dir
+    try:
+        rel = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    if not rel:
+        return None
+    target = rel if os.path.isabs(rel) else os.path.join(git_dir, rel)
+    common_dir = os.path.realpath(target)
+    return common_dir if os.path.isdir(common_dir) else None
+
+
+def _is_same_or_inside(path_value: str, parent: str) -> bool:
+    try:
+        return os.path.commonpath([os.path.normcase(path_value), os.path.normcase(parent)]) == os.path.normcase(parent)
+    except ValueError:
+        return False
+
+
+def _locate_git_dirs(real_cwd: str) -> tuple[str, str, str] | None:
+    """Locate (toplevel, git_dir, common_dir) for plain repos, linked worktrees, and submodules."""
+    folder = real_cwd
+    if not os.path.isdir(folder):
+        return None
+    while True:
+        if os.path.basename(folder) == ".git":
+            return None
+        dot_git = os.path.join(folder, ".git")
+        if os.path.isdir(dot_git):
+            git_dir = os.path.realpath(dot_git)
+            if os.path.isfile(os.path.join(git_dir, "HEAD")):
+                common_dir = _resolve_common_dir(git_dir)
+                if common_dir is None or _is_same_or_inside(real_cwd, git_dir):
+                    return None
+                return folder, git_dir, common_dir
+        elif os.path.isfile(dot_git):
+            ok, raw = _read_bounded_bytes(dot_git)
+            if not ok or not raw:
+                return None
+            try:
+                first_line = raw.decode("utf-8").splitlines()[0].strip()
+            except (UnicodeDecodeError, IndexError):
+                return None
+            if not first_line.startswith("gitdir:"):
+                return None
+            target = first_line[len("gitdir:") :].strip()
+            if not target:
+                return None
+            resolved = target if os.path.isabs(target) else os.path.join(folder, target)
+            git_dir = os.path.realpath(resolved)
+            if not os.path.isfile(os.path.join(git_dir, "HEAD")):
+                return None
+            common_dir = _resolve_common_dir(git_dir)
+            if common_dir is None or _is_same_or_inside(real_cwd, git_dir):
+                return None
+            return folder, git_dir, common_dir
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return None
+        folder = parent
+
+
+def _external_git_config_paths() -> tuple[str, ...]:
+    home = os.path.expanduser("~")
+    xdg_root = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    return (
+        os.path.join(home, ".gitconfig"),
+        os.path.join(xdg_root, "git", "config"),
+    )
+
+
+def _valid_ref_parts(ref_name: str) -> list[str] | None:
+    if not ref_name or ref_name.startswith("/") or "\\" in ref_name or "\x00" in ref_name:
+        return None
+    parts = ref_name.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return parts
+
+
+def _snapshot_git_state(
+    folder: str, git_dir: str, common_dir: str
+) -> tuple[str, dict[str, Any]] | None:
+    """Read and hash all files that govern toplevel, origin url, branch, and HEAD."""
+    if os.path.isdir(os.path.join(common_dir, "reftable")) or os.path.isdir(
+        os.path.join(git_dir, "reftable")
+    ):
+        return None
+
+    digest = hashlib.sha256()
+
+    def feed(label: str, raw: bytes | None) -> None:
+        digest.update(label.encode("utf-8"))
+        digest.update(b"\x01" if raw is not None else b"\x00")
+        if raw is not None:
+            digest.update(str(len(raw)).encode("ascii"))
+            digest.update(b":")
+            digest.update(raw)
+
+    feed("folder", folder.encode("utf-8", errors="surrogateescape"))
+    feed("git_dir", git_dir.encode("utf-8", errors="surrogateescape"))
+    feed("common_dir", common_dir.encode("utf-8", errors="surrogateescape"))
+
+    ok_head, head_raw = _read_bounded_bytes(os.path.join(git_dir, "HEAD"))
+    if not ok_head or head_raw is None:
+        return None
+    feed("HEAD", head_raw)
+
+    ok_cd, commondir_raw = _read_bounded_bytes(os.path.join(git_dir, "commondir"))
+    if not ok_cd:
+        return None
+    feed("commondir", commondir_raw)
+
+    ok_cfg, config_raw = _read_bounded_bytes(os.path.join(common_dir, "config"))
+    if not ok_cfg:
+        return None
+    feed("config", config_raw)
+
+    ok_wt_cfg, wt_config_raw = _read_bounded_bytes(os.path.join(git_dir, "config.worktree"))
+    if not ok_wt_cfg:
+        return None
+    feed("config.worktree", wt_config_raw)
+
+    ext_configs: list[bytes] = []
+    for idx, ext_path in enumerate(_external_git_config_paths()):
+        ok_ext, ext_raw = _read_bounded_bytes(ext_path)
+        if not ok_ext:
+            return None
+        feed(f"ext:{idx}", ext_raw)
+        if ext_raw is not None:
+            ext_configs.append(ext_raw)
+
+    resolved_sha: str | None = None
+    branch = ""
+    head_valid = False
+    try:
+        head_text = head_raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        head_text = ""
+
+    if head_text.startswith("ref:"):
+        target_ref = head_text[4:].strip()
+        current_ref = target_ref
+        for depth in range(_MAX_SYMREF_DEPTH):
+            parts = _valid_ref_parts(current_ref)
+            if parts is None:
+                break
+            loose_raw = None
+            loose_candidates = [os.path.join(git_dir, *parts)]
+            if common_dir != git_dir:
+                loose_candidates.append(os.path.join(common_dir, *parts))
+            read_failed = False
+            for cand_idx, cand in enumerate(loose_candidates):
+                ok_ref, ref_bytes = _read_bounded_bytes(cand)
+                if not ok_ref:
+                    read_failed = True
+                    break
+                feed(f"ref:{depth}:{cand_idx}:{current_ref}", ref_bytes)
+                if ref_bytes is not None:
+                    loose_raw = ref_bytes
+                    break
+            if read_failed:
+                return None
+            if loose_raw is not None:
+                try:
+                    ref_text = loose_raw.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    break
+                if ref_text.startswith("ref:"):
+                    current_ref = ref_text[4:].strip()
+                    continue
+                if _GIT_SHA_RE.match(ref_text):
+                    resolved_sha = ref_text.lower()
+                    head_valid = True
+                break
+            ok_packed, packed_raw = _read_bounded_bytes(os.path.join(common_dir, "packed-refs"))
+            if not ok_packed:
+                return None
+            feed("packed-refs", packed_raw)
+            if packed_raw is not None:
+                try:
+                    packed_text = packed_raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    break
+                for line in packed_text.splitlines():
+                    if not line or line[0] in ("#", "^"):
+                        continue
+                    pieces = line.split(" ", 1)
+                    if len(pieces) == 2 and pieces[1].strip() == current_ref:
+                        if _GIT_SHA_RE.match(pieces[0]):
+                            resolved_sha = pieces[0].lower()
+                            head_valid = True
+                        break
+                else:
+                    resolved_sha = ""
+                    head_valid = True
+            else:
+                resolved_sha = ""
+                head_valid = True
+            break
+        if head_valid and current_ref.startswith("refs/heads/"):
+            branch = current_ref[len("refs/heads/") :]
+    elif _GIT_SHA_RE.match(head_text):
+        resolved_sha = head_text.lower()
+        head_valid = True
+
+    return digest.hexdigest(), {
+        "config_raw": config_raw,
+        "wt_config_raw": wt_config_raw,
+        "ext_configs": ext_configs,
+        "branch": branch,
+        "head_sha": resolved_sha or "",
+        "head_valid": head_valid,
+    }
+
+
+def _parse_git_section_header(line: str) -> tuple[bool, str, str | None]:
+    """Parse a git config [section] or [section \"subsection\"] header line."""
+    in_quotes = False
+    escaped = False
+    end_idx = -1
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quotes:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+        else:
+            if ch == '"':
+                in_quotes = True
+            elif ch == "]":
+                end_idx = idx
+                break
+            elif ch in ("#", ";"):
+                return False, "", None
+    if end_idx < 2 or in_quotes or escaped:
+        return False, "", None
+    trailing = line[end_idx + 1 :].strip()
+    if trailing and trailing[0] not in ("#", ";"):
+        return False, "", None
+
+    header = line[: end_idx + 1]
+    if '"' not in header:
+        match = _GIT_UNQUOTED_SECTION_RE.match(header)
+        if not match:
+            return False, "", None
+        return True, match.group(1).lower(), match.group(2)
+
+    inner = header[1:-1]
+    quote_pos = inner.find('"')
+    section = inner[:quote_pos].strip()
+    if not section or not re.fullmatch(r"[A-Za-z0-9-]+", section) or not inner.endswith('"'):
+        return False, "", None
+    sub_chars: list[str] = []
+    sub_raw = inner[quote_pos + 1 : -1]
+    idx = 0
+    while idx < len(sub_raw):
+        ch = sub_raw[idx]
+        if ch == "\\":
+            if idx + 1 >= len(sub_raw):
+                return False, "", None
+            nxt = sub_raw[idx + 1]
+            if nxt in ('"', "\\"):
+                sub_chars.append(nxt)
+                idx += 2
+                continue
+            return False, "", None
+        if ch == '"':
+            return False, "", None
+        sub_chars.append(ch)
+        idx += 1
+    return True, section.lower(), "".join(sub_chars)
+
+
+def _parse_git_config_value(raw_value: str) -> tuple[bool, str]:
+    """Parse a single-line git config value; bail out on line continuations or complex escapes."""
+    chars: list[str] = []
+    in_quotes = False
+    leading_ws = True
+    trailing_unquoted_start = 0
+    idx = 0
+    length = len(raw_value)
+    while idx < length:
+        ch = raw_value[idx]
+        if not in_quotes:
+            if ch in ("#", ";"):
+                break
+            if ch == '"':
+                in_quotes = True
+                leading_ws = False
+                trailing_unquoted_start = len(chars)
+                idx += 1
+                continue
+            if ch == "\\":
+                return False, ""
+            if ch in (" ", "\t"):
+                if not leading_ws:
+                    chars.append(ch)
+                idx += 1
+                continue
+            leading_ws = False
+            chars.append(ch)
+            trailing_unquoted_start = len(chars)
+            idx += 1
+        else:
+            if ch == '"':
+                in_quotes = False
+                trailing_unquoted_start = len(chars)
+                idx += 1
+                continue
+            if ch == "\\":
+                if idx + 1 >= length:
+                    return False, ""
+                nxt = raw_value[idx + 1]
+                if nxt in ('"', "\\"):
+                    chars.append(nxt)
+                    idx += 2
+                    continue
+                return False, ""
+            chars.append(ch)
+            idx += 1
+    if in_quotes:
+        return False, ""
+    return True, "".join(chars[:trailing_unquoted_start])
+
+
+def _parse_git_config_origin(
+    config_text: str, *, external: bool = False, initial_url: str = ""
+) -> tuple[bool, str, bool]:
+    """Extract remote.origin.url from simple git config syntax; returns (supported, url, worktree_config)."""
+    section = ""
+    subsection: str | None = None
+    origin_url = initial_url
+    worktree_config = False
+    truthy = {"true", "1", "yes", "on"}
+    for raw_line in config_text.splitlines():
+        stripped = raw_line.lstrip(" \t")
+        if not stripped or stripped[0] in ("#", ";"):
+            continue
+        if stripped[0] == "[":
+            ok, section, subsection = _parse_git_section_header(stripped)
+            if not ok or section in ("include", "includeif"):
+                return False, "", False
+            if external and section == "remote":
+                return False, "", False
+            continue
+        if not section:
+            return False, "", False
+        if "=" not in stripped:
+            key = re.split(r"[#;]", stripped, maxsplit=1)[0].strip().lower()
+            if section == "core" and key in ("bare", "worktree"):
+                return False, "", False
+            if section == "extensions" and key == "refstorage":
+                return False, "", False
+            if section == "extensions" and key == "worktreeconfig":
+                if external:
+                    return False, "", False
+                worktree_config = True
+                continue
+            if section == "remote" and subsection == "origin" and key == "url":
+                return False, "", False
+            continue
+        raw_key, raw_val = stripped.split("=", 1)
+        key = raw_key.strip().lower()
+        ok_val, value = _parse_git_config_value(raw_val)
+        if not ok_val:
+            return False, "", False
+        if section == "core" and key == "bare" and value.lower() in truthy:
+            return False, "", False
+        if section == "core" and key == "worktree" and value:
+            return False, "", False
+        if section == "extensions" and key == "worktreeconfig":
+            if external:
+                return False, "", False
+            worktree_config = value.lower() in truthy
+            continue
+        if section == "extensions" and key == "refstorage" and value.lower() != "files":
+            return False, "", False
+        if section == "remote" and subsection == "origin" and key == "url":
+            origin_url = value
+    return True, origin_url, worktree_config
+
+
+def _has_external_git_include(blobs: dict[str, Any]) -> bool:
+    for raw in (blobs.get("config_raw"), blobs.get("wt_config_raw"), *blobs.get("ext_configs", ())):
+        if raw and _GIT_INCLUDE_RE.search(raw):
+            return True
+    return False
+
+
+def _repo_cache_file(real_cwd: str) -> Path:
+    digest = hashlib.sha256(os.path.normcase(real_cwd).encode("utf-8", errors="surrogateescape")).hexdigest()[:20]
+    return data_dir() / "repo-cache" / f"{digest}.json"
+
+
+def _read_repo_disk_cache(real_cwd: str, state_hash: str) -> tuple[str, str, str, str] | None:
+    path = _repo_cache_file(real_cwd)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("state") != state_hash:
+        return None
+    toplevel = payload.get("toplevel")
+    remote = payload.get("remote")
+    branch = payload.get("branch")
+    head = payload.get("head")
+    if all(isinstance(v, str) for v in (toplevel, remote, branch, head)):
+        return toplevel, remote, branch, head
+    return None
+
+
+def _write_repo_disk_cache(
+    real_cwd: str, state_hash: str, toplevel: str, remote: str, branch: str, head: str
+) -> None:
+    path = _repo_cache_file(real_cwd)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(
+            json.dumps(
+                {
+                    "state": state_hash,
+                    "toplevel": toplevel,
+                    "remote": remote,
+                    "branch": branch,
+                    "head": head,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+
+
+def _resolve_git_metadata_fast(real_cwd: str) -> tuple[str, str, str, str] | None:
+    """Resolve (toplevel, origin_url, branch, head_sha) without spawning git when safe."""
+    if _git is not _DEFAULT_GIT:
+        return None
+    if any(os.environ.get(var) for var in _GIT_ENV_OVERRIDES):
+        return None
+    located = _locate_git_dirs(real_cwd)
+    if located is None:
+        return None
+    folder, git_dir, common_dir = located
+    snap = _snapshot_git_state(folder, git_dir, common_dir)
+    if snap is None:
+        return None
+    before_hash, blobs = snap
+
+    if blobs["head_valid"]:
+        ext_ok = True
+        for ext_raw in blobs["ext_configs"]:
+            try:
+                ext_text = ext_raw.decode("utf-8")
+            except UnicodeDecodeError:
+                ext_ok = False
+                break
+            supported_ext, _, _ = _parse_git_config_origin(ext_text, external=True)
+            if not supported_ext:
+                ext_ok = False
+                break
+        if ext_ok:
+            cfg_raw = blobs["config_raw"]
+            if cfg_raw is None:
+                supported_cfg, origin_url, has_wt_cfg = True, "", False
+            else:
+                try:
+                    supported_cfg, origin_url, has_wt_cfg = _parse_git_config_origin(
+                        cfg_raw.decode("utf-8")
+                    )
+                except UnicodeDecodeError:
+                    supported_cfg, origin_url, has_wt_cfg = False, "", False
+            wt_raw = blobs["wt_config_raw"]
+            if supported_cfg and has_wt_cfg and wt_raw is not None:
+                try:
+                    supported_cfg, origin_url, _ = _parse_git_config_origin(
+                        wt_raw.decode("utf-8"), initial_url=origin_url
+                    )
+                except UnicodeDecodeError:
+                    supported_cfg = False
+            if supported_cfg:
+                after = _snapshot_git_state(folder, git_dir, common_dir)
+                if after is not None and after[0] == before_hash:
+                    toplevel = folder.replace("\\", "/") if os.name == "nt" else folder
+                    return toplevel, origin_url, blobs["branch"], blobs["head_sha"]
+
+    if _has_external_git_include(blobs):
+        return None
+
+    cached = _read_repo_disk_cache(real_cwd, before_hash)
+    if cached is not None:
+        return cached
+
+    ok_top, rc_top, toplevel = _git_checked(real_cwd, "rev-parse", "--show-toplevel")
+    if not ok_top or rc_top != 0 or not toplevel:
+        return None
+    real_root = os.path.realpath(toplevel)
+    ok_rem, rc_rem, remote = _git_checked(real_root, "config", "--get", "remote.origin.url")
+    ok_br, rc_br, branch = _git_checked(real_root, "branch", "--show-current")
+    ok_hd, rc_hd, head = _git_checked(real_root, "rev-parse", "HEAD")
+    unborn_head = rc_hd == 128 and blobs["head_valid"] and blobs["head_sha"] == ""
+    if (
+        ok_rem
+        and rc_rem in (0, 1)
+        and ok_br
+        and rc_br == 0
+        and ok_hd
+        and (rc_hd == 0 or unborn_head)
+    ):
+        after = _snapshot_git_state(folder, git_dir, common_dir)
+        if after is not None and after[0] == before_hash:
+            _write_repo_disk_cache(real_cwd, before_hash, toplevel, remote, branch, head)
+        return toplevel, remote, branch, head
+    return toplevel, remote, branch, head
 
 
 def _normalize_remote(remote: str) -> str:
@@ -210,11 +845,13 @@ def _normalize_remote(remote: str) -> str:
     if remote.endswith(".git"):
         remote = remote[:-4]
     if "://" in remote:
-        parsed = urllib.parse.urlsplit(remote)
+        from urllib import parse as urllib_parse
+
+        parsed = urllib_parse.urlsplit(remote)
         hostname = parsed.hostname or ""
         if parsed.port:
             hostname = f"{hostname}:{parsed.port}"
-        remote = urllib.parse.urlunsplit(
+        remote = urllib_parse.urlunsplit(
             (parsed.scheme, hostname, parsed.path, parsed.query, parsed.fragment)
         )
     return remote.rstrip("/")
@@ -358,9 +995,17 @@ class MemorySearchResult:
 def _resolve_repo_cached(cwd: str) -> RepoContext:
     given_cwd = cwd
     cwd = os.path.realpath(cwd)
-    given_root = _git(cwd, "rev-parse", "--show-toplevel") or given_cwd
-    root = os.path.realpath(given_root)
-    raw_remote = _git(root, "config", "--get", "remote.origin.url")
+    fast = _resolve_git_metadata_fast(cwd)
+    if fast is not None:
+        fast_root, raw_remote, branch, head_sha = fast
+        given_root = fast_root or given_cwd
+        root = os.path.realpath(given_root)
+    else:
+        given_root = _git(cwd, "rev-parse", "--show-toplevel") or given_cwd
+        root = os.path.realpath(given_root)
+        raw_remote = _git(root, "config", "--get", "remote.origin.url")
+        branch = _git(root, "branch", "--show-current")
+        head_sha = _git(root, "rev-parse", "HEAD")
     remote = _normalize_remote(raw_remote)
     identity = remote or f"local:{root}"
     app_id = _legacy_project_id(given_cwd, given_root, raw_remote, identity)
@@ -369,8 +1014,8 @@ def _resolve_repo_cached(cwd: str) -> RepoContext:
         root=root,
         identity=identity,
         app_id=app_id,
-        branch=_git(root, "branch", "--show-current") or "detached",
-        head_sha=_git(root, "rev-parse", "HEAD"),
+        branch=branch or "detached",
+        head_sha=head_sha,
         project_id=_project_id(root, identity, app_id),
         directory=_relative_directory(cwd, root),
     )
@@ -408,8 +1053,15 @@ def cache_plugin_api_key() -> bool:
         return False
 
     directory = data_dir()
-    directory.mkdir(parents=True, exist_ok=True)
     path = directory / "api-key"
+    encoded = configured.encode("utf-8")
+    try:
+        if path.read_bytes() == encoded:
+            return True
+    except OSError:
+        pass
+
+    directory.mkdir(parents=True, exist_ok=True)
     temporary = directory / f"api-key.{os.getpid()}.tmp"
     descriptor = os.open(
         temporary,
@@ -419,7 +1071,15 @@ def cache_plugin_api_key() -> bool:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(configured)
-        os.replace(temporary, path)
+        try:
+            os.replace(temporary, path)
+        except PermissionError:
+            try:
+                if path.read_bytes() == encoded:
+                    return True
+            except OSError:
+                pass
+            raise
         os.chmod(path, 0o600)
     finally:
         try:
@@ -726,12 +1386,12 @@ class EvidenceStore:
                (repo_id, app_id, session_id, created_at, kind, payload_json)
                VALUES (?, ?, ?, ?, ?, ?)""",
             (
-                repo.identity,
-                repo.app_id,
-                session_id,
+                _escape_surrogates(repo.identity),
+                _escape_surrogates(repo.app_id),
+                _escape_surrogates(session_id),
                 utc_now(),
-                kind,
-                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                _escape_surrogates(kind),
+                _dumps_utf8_json(payload, sort_keys=True),
             ),
         )
         self.conn.commit()
@@ -1257,7 +1917,7 @@ class EvidenceStore:
 
 
 def _session_id(hook_input: dict[str, Any]) -> str:
-    return str(hook_input.get("session_id") or "unknown-session")
+    return _escape_surrogates(str(hook_input.get("session_id") or "unknown-session"))
 
 
 def record_session_start(store: EvidenceStore, hook_input: dict[str, Any]) -> None:
@@ -1831,14 +2491,15 @@ def platform_headers(key: str) -> dict[str, str]:
 def _request_json(
     url: str, key: str, payload: dict[str, Any], timeout: float
 ) -> tuple[dict[str, Any] | list[Any], int, int]:
-    raw = json.dumps(payload, ensure_ascii=False).encode()
-    request = urllib.request.Request(
+    urllib_mod = _urllib()
+    raw = _dumps_utf8_json(payload).encode("utf-8")
+    request = urllib_mod.request.Request(
         url,
         data=raw,
         headers=platform_headers(key),
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urllib_mod.request.urlopen(request, timeout=timeout) as response:
         response_raw = response.read()
     parsed = json.loads(response_raw or b"{}")
     return parsed, len(raw), len(response_raw)
@@ -1848,11 +2509,12 @@ def _request_json_with_network_retry(
     url: str, key: str, payload: dict[str, Any], timeout: float
 ) -> tuple[dict[str, Any] | list[Any], int, int]:
     """Retry one transient connection failure without retrying API responses."""
+    urllib_mod = _urllib()
     try:
         return _request_json(url, key, payload, timeout)
-    except urllib.error.HTTPError:
+    except urllib_mod.error.HTTPError:
         raise
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (urllib_mod.error.URLError, TimeoutError, OSError):
         time.sleep(0.25)
         return _request_json(url, key, payload, timeout)
 
@@ -1860,12 +2522,13 @@ def _request_json_with_network_retry(
 def _get_json(
     url: str, key: str, timeout: float
 ) -> tuple[dict[str, Any] | list[Any], int]:
-    request = urllib.request.Request(
+    urllib_mod = _urllib()
+    request = urllib_mod.request.Request(
         url,
         headers=platform_headers(key),
         method="GET",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urllib_mod.request.urlopen(request, timeout=timeout) as response:
         response_raw = response.read()
     return json.loads(response_raw or b"{}"), len(response_raw)
 
@@ -1911,6 +2574,7 @@ def _wait_for_event(api_url: str, key: str, event_id: str) -> tuple[str, int, in
     poll_seconds = max(float(os.environ.get("MEM0_CODE_EVENT_POLL_SECONDS", "1")), 0.1)
     deadline = time.monotonic() + wait_seconds
     response_chars = 0
+    urllib_mod = _urllib()
     while time.monotonic() < deadline:
         touch_handoff_heartbeat()
         try:
@@ -1919,12 +2583,12 @@ def _wait_for_event(api_url: str, key: str, event_id: str) -> tuple[str, int, in
                 key,
                 min(10, poll_seconds + 5),
             )
-        except urllib.error.HTTPError as exc:
+        except urllib_mod.error.HTTPError as exc:
             if exc.code not in {408, 429} and exc.code < 500:
                 raise
             time.sleep(poll_seconds)
             continue
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib_mod.error.URLError, TimeoutError, OSError):
             # The extraction job is durable server-side. A transient polling
             # failure must not discard a job that may still complete normally.
             time.sleep(poll_seconds)
@@ -2556,13 +3220,14 @@ def _collect_memory_ids(
 
 
 def _delete_memory(api_url: str, key: str, memory_id: str) -> bool:
-    request = urllib.request.Request(
-        f"{api_url}/v1/memories/{urllib.parse.quote(memory_id)}/",
+    urllib_mod = _urllib()
+    request = urllib_mod.request.Request(
+        f"{api_url}/v1/memories/{urllib_mod.parse.quote(memory_id)}/",
         headers=platform_headers(key),
         method="DELETE",
     )
     try:
-        with urllib.request.urlopen(request, timeout=15):
+        with urllib_mod.request.urlopen(request, timeout=15):
             return True
     except Exception:
         return False
