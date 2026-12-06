@@ -187,6 +187,7 @@ def bounded(value: Any, limit: int) -> str:
 
 
 def _git(cwd: str, *args: str) -> str:
+    extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
     try:
         result = subprocess.run(
             ["git", "-C", cwd, *args],
@@ -194,6 +195,7 @@ def _git(cwd: str, *args: str) -> str:
             capture_output=True,
             text=True,
             timeout=0.5,
+            **extra,
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -452,8 +454,8 @@ def detached_process_kwargs(platform: str | None = None) -> dict:
     """Keep a spawned worker alive after the coding agent exits, on POSIX and Windows."""
     if (platform or sys.platform) == "win32":
         return {
-            "creationflags": subprocess.DETACHED_PROCESS
-            | subprocess.CREATE_NEW_PROCESS_GROUP
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         }
     return {"start_new_session": True}
 
