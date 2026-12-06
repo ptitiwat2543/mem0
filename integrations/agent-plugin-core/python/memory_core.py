@@ -8,12 +8,14 @@ The agent can search those memories during later work in the repository.
 
 from __future__ import annotations
 
+import base64
 import functools
 import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -212,6 +214,57 @@ def _dumps_utf8_json(value: Any, *, sort_keys: bool = False) -> str:
     )
 
 
+def _encode_lossless_path(path_text: str) -> str:
+    if not _SURROGATE_RE.search(path_text):
+        return ""
+    return base64.b64encode(path_text.encode("utf-8", errors="surrogatepass")).decode("ascii")
+
+
+def _decode_lossless_path(safe_text: str, raw_b64: str) -> str:
+    if not raw_b64:
+        return safe_text
+    try:
+        return base64.b64decode(raw_b64.encode("ascii")).decode("utf-8", errors="surrogatepass")
+    except (ValueError, UnicodeDecodeError):
+        return safe_text
+
+
+def _sanitize_sql_params(params: Any) -> Any:
+    if isinstance(params, dict):
+        changed = False
+        out_dict: dict[Any, Any] = {}
+        for key, val in params.items():
+            if isinstance(val, str) and _SURROGATE_RE.search(val):
+                out_dict[key] = _escape_surrogates(val)
+                changed = True
+            else:
+                out_dict[key] = val
+        return out_dict if changed else params
+    if isinstance(params, (tuple, list)):
+        changed = False
+        out_list: list[Any] = []
+        for val in params:
+            if isinstance(val, str) and _SURROGATE_RE.search(val):
+                out_list.append(_escape_surrogates(val))
+                changed = True
+            else:
+                out_list.append(val)
+        return tuple(out_list) if changed else params
+    return params
+
+
+class _Utf8Connection(sqlite3.Connection):
+    """Escape lone UTF-16 surrogates in bound SQLite text parameters consistently."""
+
+    def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+        return super().execute(sql, _sanitize_sql_params(parameters))
+
+    def executemany(self, sql: str, seq_of_parameters: Iterable[Any]) -> sqlite3.Cursor:
+        return super().executemany(
+            sql, (_sanitize_sql_params(item) for item in seq_of_parameters)
+        )
+
+
 def redact(value: Any) -> str:
     text = (
         value
@@ -272,7 +325,7 @@ def _git_checked(cwd: str, *args: str) -> tuple[bool, int, str]:
             timeout=0.5,
             **extra,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, UnicodeEncodeError):
         return False, -1, ""
     return True, result.returncode, result.stdout.strip() if result.returncode == 0 else ""
 
@@ -375,13 +428,91 @@ def _locate_git_dirs(real_cwd: str) -> tuple[str, str, str] | None:
         folder = parent
 
 
-def _external_git_config_paths() -> tuple[str, ...]:
-    home = os.path.expanduser("~")
-    xdg_root = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
-    return (
-        os.path.join(home, ".gitconfig"),
-        os.path.join(xdg_root, "git", "config"),
-    )
+def _system_git_config_paths() -> tuple[str, ...] | None:
+    """Return Git's default system config files, or None when layout cannot be verified."""
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return None
+    real_git = os.path.realpath(git_exe)
+    bin_dir = os.path.dirname(real_git)
+    bin_name = os.path.basename(bin_dir).lower()
+
+    candidates: list[str] = []
+    if os.name == "nt":
+        program_data = os.environ.get("PROGRAMDATA")
+        if not program_data:
+            return None
+        candidates.append(os.path.join(program_data, "Git", "config"))
+        prefix = os.path.dirname(bin_dir)
+        prefix_name = os.path.basename(prefix).lower()
+        if bin_name == "bin" and prefix_name in ("mingw64", "mingw32", "clangarm64", "usr"):
+            top_prefix = os.path.dirname(prefix)
+            etc_roots = [top_prefix, prefix]
+            if not any(os.path.isdir(os.path.join(root, "etc")) for root in etc_roots):
+                return None
+            for root in etc_roots:
+                candidates.append(os.path.join(root, "etc", "gitconfig"))
+        elif bin_name in ("cmd", "bin"):
+            if not os.path.isdir(os.path.join(prefix, "etc")):
+                return None
+            candidates.append(os.path.join(prefix, "etc", "gitconfig"))
+            for arch in ("mingw64", "mingw32", "clangarm64"):
+                arch_dir = os.path.join(prefix, arch)
+                if os.path.isdir(arch_dir):
+                    candidates.append(os.path.join(arch_dir, "etc", "gitconfig"))
+        else:
+            return None
+    else:
+        if bin_name != "bin":
+            return None
+        if sys.platform == "darwin" and real_git == "/usr/bin/git":
+            return None
+        prefix = os.path.dirname(bin_dir)
+        candidates.append("/etc/gitconfig")
+        if prefix not in ("", "/", "/usr"):
+            if not os.path.isdir(os.path.join(prefix, "etc")):
+                return None
+            candidates.append(os.path.join(prefix, "etc", "gitconfig"))
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in candidates:
+        key = os.path.normcase(os.path.abspath(item))
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return tuple(unique)
+
+
+def _external_git_config_paths() -> tuple[str, ...] | None:
+    system_paths = _system_git_config_paths()
+    if system_paths is None:
+        return None
+    homes: list[str] = []
+    env_home = os.environ.get("HOME")
+    if env_home:
+        homes.append(env_home)
+    expanded_home = os.path.expanduser("~")
+    if expanded_home:
+        homes.append(expanded_home)
+
+    candidates: list[str] = list(system_paths)
+    xdg_env = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_env:
+        candidates.append(os.path.join(xdg_env, "git", "config"))
+    for home in homes:
+        candidates.append(os.path.join(home, ".gitconfig"))
+        if not xdg_env:
+            candidates.append(os.path.join(home, ".config", "git", "config"))
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in candidates:
+        key = os.path.normcase(os.path.abspath(item))
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return tuple(unique)
 
 
 def _valid_ref_parts(ref_name: str) -> list[str] | None:
@@ -412,9 +543,9 @@ def _snapshot_git_state(
             digest.update(b":")
             digest.update(raw)
 
-    feed("folder", folder.encode("utf-8", errors="surrogateescape"))
-    feed("git_dir", git_dir.encode("utf-8", errors="surrogateescape"))
-    feed("common_dir", common_dir.encode("utf-8", errors="surrogateescape"))
+    feed("folder", folder.encode("utf-8", errors="surrogatepass"))
+    feed("git_dir", git_dir.encode("utf-8", errors="surrogatepass"))
+    feed("common_dir", common_dir.encode("utf-8", errors="surrogatepass"))
 
     ok_head, head_raw = _read_bounded_bytes(os.path.join(git_dir, "HEAD"))
     if not ok_head or head_raw is None:
@@ -436,8 +567,11 @@ def _snapshot_git_state(
         return None
     feed("config.worktree", wt_config_raw)
 
+    ext_paths = _external_git_config_paths()
+    if ext_paths is None:
+        return None
     ext_configs: list[bytes] = []
-    for idx, ext_path in enumerate(_external_git_config_paths()):
+    for idx, ext_path in enumerate(ext_paths):
         ok_ext, ext_raw = _read_bounded_bytes(ext_path)
         if not ok_ext:
             return None
@@ -707,7 +841,7 @@ def _has_external_git_include(blobs: dict[str, Any]) -> bool:
 
 
 def _repo_cache_file(real_cwd: str) -> Path:
-    digest = hashlib.sha256(os.path.normcase(real_cwd).encode("utf-8", errors="surrogateescape")).hexdigest()[:20]
+    digest = hashlib.sha256(os.path.normcase(real_cwd).encode("utf-8", errors="surrogatepass")).hexdigest()[:20]
     return data_dir() / "repo-cache" / f"{digest}.json"
 
 
@@ -715,7 +849,7 @@ def _read_repo_disk_cache(real_cwd: str, state_hash: str) -> tuple[str, str, str
     path = _repo_cache_file(real_cwd)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
     if not isinstance(payload, dict) or payload.get("state") != state_hash:
         return None
@@ -974,8 +1108,8 @@ class RepoContext:
 def _project_id(root: str, identity: str, app_id: str) -> str:
     """The shared namespace: includes a host hash so repos with the same owner/name on different hosts stay apart."""
     if not identity.startswith("local:"):
-        return f"{app_id}-{hashlib.sha256(identity.encode()).hexdigest()[:10]}"
-    return f"local-{app_id}-{hashlib.sha256(root.encode()).hexdigest()[:10]}"
+        return f"{app_id}-{hashlib.sha256(identity.encode('utf-8', errors='surrogatepass')).hexdigest()[:10]}"
+    return f"local-{app_id}-{hashlib.sha256(root.encode('utf-8', errors='surrogatepass')).hexdigest()[:10]}"
 
 
 def _relative_directory(cwd: str, root: str) -> str:
@@ -1055,11 +1189,19 @@ def cache_plugin_api_key() -> bool:
     directory = data_dir()
     path = directory / "api-key"
     encoded = configured.encode("utf-8")
+    existing: bytes | None = None
     try:
-        if path.read_bytes() == encoded:
-            return True
+        existing = path.read_bytes()
     except OSError:
-        pass
+        existing = None
+    if existing == encoded:
+        try:
+            mode = path.stat().st_mode & 0o777
+            if mode != 0o600:
+                os.chmod(path, 0o600)
+            return True
+        except FileNotFoundError:
+            pass
 
     directory.mkdir(parents=True, exist_ok=True)
     temporary = directory / f"api-key.{os.getpid()}.tmp"
@@ -1226,7 +1368,7 @@ class EvidenceStore:
             self._open()
 
     def _open(self) -> None:
-        self.conn = sqlite3.connect(self.path, timeout=10)
+        self.conn = sqlite3.connect(self.path, timeout=10, factory=_Utf8Connection)
         self.conn.row_factory = sqlite3.Row
         try:
             self.conn.execute("PRAGMA journal_mode=WAL")
@@ -1364,6 +1506,7 @@ class EvidenceStore:
         self._ensure_column("retrievals", "context_chars", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("flushes", "attempts", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("session_scopes", "directory", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column("session_scopes", "root_raw", "TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def _ensure_column(self, table: str, column: str, declaration: str) -> None:
@@ -1422,37 +1565,50 @@ class EvidenceStore:
         if session_id == "unknown-session":
             return current
 
+        safe_session_id = _escape_surrogates(session_id)
+        safe_identity = _escape_surrogates(current.identity)
+        safe_app_id = _escape_surrogates(current.app_id)
+        safe_root = _escape_surrogates(current.root)
+        raw_root = _encode_lossless_path(current.root)
+        safe_branch = _escape_surrogates(current.branch)
+        safe_head_sha = _escape_surrogates(current.head_sha)
+        safe_directory = _escape_surrogates(current.directory)
+
         with self.conn:
             self.conn.execute(
                 """INSERT OR IGNORE INTO session_scopes
-                   (session_id, repo_id, app_id, root, branch, head_sha, created_at, directory)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (session_id, repo_id, app_id, root, root_raw, branch, head_sha, created_at, directory)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    session_id,
-                    current.identity,
-                    current.app_id,
-                    current.root,
-                    current.branch,
-                    current.head_sha,
+                    safe_session_id,
+                    safe_identity,
+                    safe_app_id,
+                    safe_root,
+                    raw_root,
+                    safe_branch,
+                    safe_head_sha,
                     utc_now(),
-                    current.directory,
+                    safe_directory,
                 ),
             )
         scope = self.conn.execute(
-            "SELECT * FROM session_scopes WHERE session_id = ?", (session_id,)
+            "SELECT * FROM session_scopes WHERE session_id = ?", (safe_session_id,)
         ).fetchone()
         same_git_repo = (
-            current.identity == scope["repo_id"] and bool(current.head_sha)
+            safe_identity == scope["repo_id"] and bool(current.head_sha)
         )
-        pinned = current if same_git_repo else resolve_repo(str(scope["root"]))
+        stored_root = _decode_lossless_path(
+            str(scope["root"]), str(scope["root_raw"] or "")
+        )
+        pinned = current if same_git_repo else resolve_repo(stored_root)
         return RepoContext(
             cwd=current.cwd,
             root=pinned.root,
             identity=str(scope["repo_id"]),
             app_id=str(scope["app_id"]),
-            branch=pinned.branch,
-            head_sha=pinned.head_sha,
-            project_id=pinned.project_id,
+            branch=_escape_surrogates(pinned.branch),
+            head_sha=_escape_surrogates(pinned.head_sha),
+            project_id=_escape_surrogates(pinned.project_id),
             directory=str(scope["directory"] or ""),
         )
 

@@ -278,6 +278,120 @@ class HookLatencyFixesTest(unittest.TestCase):
         third = memory_core.resolve_repo(str(repo_dir))
         self.assertEqual(third.identity, "https://github.com/example/multi-v2")
 
+        # Corrupt non-UTF-8 cache file is treated as a cache miss instead of crashing
+        cache_path = memory_core._repo_cache_file(os.path.realpath(str(repo_dir)))
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_bytes(b"\xff\xfe\x80\x81")
+        memory_core._resolve_repo_cached.cache_clear()
+        fourth = memory_core.resolve_repo(str(repo_dir))
+        self.assertEqual(fourth.identity, "https://github.com/example/multi-v2")
+
+    def test_system_git_config_checked_and_unverified_layout_falls_back(self) -> None:
+        repo_dir = self.tmp / "sys-cfg-repo"
+        _init_git_repo(repo_dir, remote="https://github.com/example/local.git")
+        _commit_file(repo_dir, "a.txt", "1\n", "init")
+
+        # Safe system config keeps zero-spawn direct path
+        safe_sys = self.tmp / "safe-gitconfig"
+        safe_sys.write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
+        with mock.patch.object(memory_core, "_system_git_config_paths", return_value=(str(safe_sys),)):
+            ctx = self._assert_matches_cli(repo_dir, expect_zero_spawns=True)
+            self.assertEqual(ctx.identity, "https://github.com/example/local")
+
+        # System config defining [remote "origin"] forces git fallback
+        remote_sys = self.tmp / "remote-gitconfig"
+        remote_sys.write_text('[remote "origin"]\n\turl = https://github.com/example/sys.git\n', encoding="utf-8")
+        with mock.patch.object(memory_core, "_system_git_config_paths", return_value=(str(remote_sys),)):
+            memory_core._resolve_repo_cached.cache_clear()
+            with mock.patch.object(subprocess, "run", wraps=subprocess.run) as spy:
+                memory_core.resolve_repo(str(repo_dir))
+                self.assertGreater(spy.call_count, 0)
+
+        # System config containing [include] bypasses both direct parse and disk cache
+        inc_sys = self.tmp / "include-gitconfig"
+        inc_sys.write_text("[include]\n\tpath = /nonexistent/extra.cfg\n", encoding="utf-8")
+        with mock.patch.object(memory_core, "_system_git_config_paths", return_value=(str(inc_sys),)):
+            for _ in range(2):
+                memory_core._resolve_repo_cached.cache_clear()
+                with mock.patch.object(subprocess, "run", wraps=subprocess.run) as spy:
+                    memory_core.resolve_repo(str(repo_dir))
+                    self.assertGreater(spy.call_count, 0)
+
+        # Unverifiable git install layout (None) falls back to git CLI
+        with mock.patch.object(memory_core, "_system_git_config_paths", return_value=None):
+            memory_core._resolve_repo_cached.cache_clear()
+            with mock.patch.object(subprocess, "run", wraps=subprocess.run) as spy:
+                memory_core.resolve_repo(str(repo_dir))
+                self.assertGreater(spy.call_count, 0)
+
+        # Shim path outside recognized Git layout returns None
+        shim_git = self.tmp / "shims" / ("git.exe" if os.name == "nt" else "git")
+        shim_git.parent.mkdir(parents=True, exist_ok=True)
+        shim_git.write_bytes(b"")
+        with mock.patch.object(memory_core.shutil, "which", return_value=str(shim_git)):
+            self.assertIsNone(memory_core._system_git_config_paths())
+
+    def test_repo_for_session_sanitizes_surrogates_and_roundtrips_root_losslessly(self) -> None:
+        raw_root = str(self.tmp / "dir-\udc81-high-\ud800")
+        other_root = str(self.tmp / "other-dir")
+        first_ctx = memory_core.RepoContext(
+            cwd=raw_root + os.sep + "sub-\udc81",
+            root=raw_root,
+            identity="local:" + raw_root,
+            app_id="app-\udc81",
+            branch="feat/\udc81",
+            head_sha="abc123",
+            project_id=memory_core._project_id(raw_root, "local:" + raw_root, "app-\udc81"),
+            directory="sub-\udc81",
+        )
+        other_ctx = memory_core.RepoContext(
+            cwd=other_root,
+            root=other_root,
+            identity="local:" + other_root,
+            app_id="other",
+            branch="main",
+            head_sha="def456",
+            project_id="local-other-0000000000",
+            directory="",
+        )
+        seen_resolve_args: list[str | None] = []
+
+        def fake_resolve(target: str | None) -> memory_core.RepoContext:
+            seen_resolve_args.append(target)
+            return other_ctx if target == other_root else first_ctx
+
+        store = memory_core.EvidenceStore()
+        try:
+            with mock.patch.object(memory_core, "resolve_repo", side_effect=fake_resolve):
+                pinned1 = store.repo_for_session("sess-\udc81", first_ctx.cwd)
+                self.assertEqual(pinned1.root, raw_root)
+                self.assertEqual(pinned1.identity, memory_core._escape_surrogates(first_ctx.identity))
+                self.assertEqual(pinned1.branch, "feat/\\udc81")
+                self.assertEqual(pinned1.directory, "sub-\\udc81")
+
+                # Switching cwd away must pass the exact unescaped root back into resolve_repo
+                seen_resolve_args.clear()
+                pinned2 = store.repo_for_session("sess-\udc81", other_root)
+                self.assertEqual(seen_resolve_args, [other_root, raw_root])
+                self.assertEqual(pinned2.root, raw_root)
+
+            row = store.conn.execute(
+                "SELECT session_id, repo_id, root, root_raw, branch, directory FROM session_scopes"
+            ).fetchone()
+            for col in ("session_id", "repo_id", "root", "root_raw", "branch", "directory"):
+                row[col].encode("utf-8")
+            self.assertTrue(row["root_raw"])
+
+            # Other SQLite tables also escape bound lone surrogates via _Utf8Connection
+            store.start_subagent(first_ctx, "sess-\udc81", "ag-\ud800", "worker-\udc81", 10)
+            store.operation(first_ctx, "sess-\udc81", "op-\udc81", 1.5, True, error="err-\ud800")
+            # Telemetry scoped digest handles lone surrogates without raising
+            with mock.patch.dict(os.environ, {"MEM0_TELEMETRY": "true"}):
+                digest = telemetry._scoped_digest(first_ctx.identity)
+                self.assertEqual(len(digest), 16)
+        finally:
+            store.close()
+
     def test_include_config_and_env_override_and_monkeypatched_git_bypass_fast_path(self) -> None:
         repo_dir = self.tmp / "included"
         ext_cfg = self.tmp / "extra.gitconfig"
@@ -334,6 +448,56 @@ class HookLatencyFixesTest(unittest.TestCase):
             # Identical value must skip os.replace completely
             with mock.patch.object(os, "replace", side_effect=AssertionError("should not rewrite")):
                 self.assertTrue(memory_core.cache_plugin_api_key())
+
+            # Broad permissions on an unchanged file must re-enforce 0o600 without rewriting content
+            orig_stat = pathlib.Path.stat
+            fake_stat_broad = mock.Mock(st_mode=0o100644)
+
+            def stat_broad(self_path: pathlib.Path, *args: object, **kwargs: object) -> object:
+                if self_path == key_path:
+                    return fake_stat_broad
+                return orig_stat(self_path, *args, **kwargs)
+
+            with (
+                mock.patch.object(pathlib.Path, "stat", stat_broad),
+                mock.patch.object(os, "chmod") as spy_chmod,
+                mock.patch.object(os, "replace", side_effect=AssertionError("should not rewrite")),
+            ):
+                self.assertTrue(memory_core.cache_plugin_api_key())
+                spy_chmod.assert_called_once_with(key_path, 0o600)
+
+            # Already-0o600 unchanged file skips both chmod and replace
+            fake_stat_tight = mock.Mock(st_mode=0o100600)
+
+            def stat_tight(self_path: pathlib.Path, *args: object, **kwargs: object) -> object:
+                if self_path == key_path:
+                    return fake_stat_tight
+                return orig_stat(self_path, *args, **kwargs)
+
+            with (
+                mock.patch.object(pathlib.Path, "stat", stat_tight),
+                mock.patch.object(os, "chmod", side_effect=AssertionError("should not chmod")),
+                mock.patch.object(os, "replace", side_effect=AssertionError("should not rewrite")),
+            ):
+                self.assertTrue(memory_core.cache_plugin_api_key())
+
+            # If unchanged file vanishes before chmod, fall through and recreate atomically
+            chmod_calls = 0
+
+            def vanish_once(target: object, mode: int) -> None:
+                nonlocal chmod_calls
+                chmod_calls += 1
+                if chmod_calls == 1:
+                    key_path.unlink(missing_ok=True)
+                    raise FileNotFoundError("vanished")
+
+            with (
+                mock.patch.object(pathlib.Path, "stat", stat_broad),
+                mock.patch.object(os, "chmod", side_effect=vanish_once),
+            ):
+                self.assertTrue(memory_core.cache_plugin_api_key())
+            self.assertEqual(chmod_calls, 2)
+            self.assertEqual(key_path.read_text(encoding="utf-8"), "m0-key-one")
 
         # Rotating key performs atomic replace
         with mock.patch.dict(os.environ, {"PLUGIN_OPTION_API_KEY": "m0-key-two"}):

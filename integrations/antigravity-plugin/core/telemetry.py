@@ -254,7 +254,9 @@ def _scoped_digest(value: str, length: int = 16) -> str:
     salt = _install_salt()
     if not salt:
         return ""
-    return hashlib.sha256(f"{salt}:{value}".encode("utf-8")).hexdigest()[:length]
+    return hashlib.sha256(
+        f"{salt}:{value}".encode("utf-8", errors="surrogatepass")
+    ).hexdigest()[:length]
 
 
 def _safe_value(value: Any) -> Any:
