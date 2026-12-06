@@ -138,7 +138,9 @@ def is_enabled() -> bool:
 
 def _digest(value: str, length: int = 16) -> str:
     """Unsalted digest. Only for values that are already secrets (API keys)."""
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:length]
+    return hashlib.sha256(
+        value.encode("utf-8", errors="surrogatepass")
+    ).hexdigest()[:length]
 
 
 def _salt_path() -> Path:

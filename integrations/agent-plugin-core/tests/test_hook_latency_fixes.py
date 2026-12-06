@@ -392,6 +392,69 @@ class HookLatencyFixesTest(unittest.TestCase):
         finally:
             store.close()
 
+    def test_unknown_session_flush_handoff_and_legacy_map_handle_surrogates(self) -> None:
+        raw_root = str(self.tmp / "unknown-\udc81-high-\ud800")
+        raw_remote = "https://github.com/example/repo-\udc81.git"
+        map_dir = self.fake_home / ".mem0"
+        map_dir.mkdir(parents=True, exist_ok=True)
+        (map_dir / "project_map.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(pathlib.Path, "home", return_value=self.fake_home):
+            self.assertEqual(memory_core._legacy_project_map(raw_root, raw_root, raw_remote), "")
+
+        ctx = memory_core.RepoContext(
+            cwd=raw_root,
+            root=raw_root,
+            identity="local:" + raw_root,
+            app_id="app-\udc81",
+            branch="main",
+            head_sha="",
+            project_id=memory_core._project_id(raw_root, "local:" + raw_root, "app-\udc81"),
+            directory="",
+        )
+        store = memory_core.EvidenceStore()
+        try:
+            with mock.patch.object(memory_core, "resolve_repo", return_value=ctx):
+                unknown_repo = store.repo_for_session("unknown-session", raw_root)
+            store.record_event(unknown_repo, "unknown-session", "user_prompt", {"text": "save this work \udc81"})
+            prepared = store.prepare_flush(unknown_repo, "unknown-session", "session-end")
+            self.assertIsNotNone(prepared)
+            packet_id, events = prepared
+            self.assertEqual(len(packet_id), 32)
+            self.assertEqual(len(events), 1)
+
+            hook_input = {"cwd": raw_root, "session_id": "sess-\udc81"}
+            with (
+                mock.patch.object(hook_runner, "_launch_handoff", return_value=True) as spy_launch,
+                mock.patch.dict(os.environ, {"MEM0_API_KEY": "m0-test-\udc81"}),
+            ):
+                hook_runner.hand_off_flush(hook_input, "session-end")
+                self.assertTrue(hook_runner.schedule_idle_flush(store, hook_input, unknown_repo, "unknown-session") is False)
+                self.assertEqual(spy_launch.call_count, 1)
+
+            # Separate event for idle flush path (no inflight flush)
+            idle_repo = memory_core.RepoContext(
+                cwd=raw_root + "-idle",
+                root=raw_root + "-idle",
+                identity="local:" + raw_root + "-idle",
+                app_id="app-idle",
+                branch="main",
+                head_sha="",
+                project_id="local-idle-0000000000",
+                directory="",
+            )
+            store.record_event(idle_repo, "unknown-session", "user_prompt", {"text": "idle prompt \ud800"})
+            with (
+                mock.patch.object(hook_runner, "_launch_handoff", return_value=True) as spy_idle,
+                mock.patch.dict(os.environ, {"MEM0_API_KEY": "m0-test-key"}),
+            ):
+                self.assertTrue(hook_runner.schedule_idle_flush(store, {"cwd": raw_root}, idle_repo, "unknown-session"))
+                self.assertEqual(spy_idle.call_count, 1)
+
+            hook_runner.log_failure(ValueError("err-\udc81"))
+            self.assertEqual(len(telemetry._digest("key-\udc81")), 16)
+        finally:
+            store.close()
+
     def test_include_config_and_env_override_and_monkeypatched_git_bypass_fast_path(self) -> None:
         repo_dir = self.tmp / "included"
         ext_cfg = self.tmp / "extra.gitconfig"

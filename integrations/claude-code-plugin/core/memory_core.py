@@ -1059,7 +1059,9 @@ def _legacy_project_map(cwd: str, root: str, raw_remote: str) -> str:
 
     keys = list(dict.fromkeys([cwd, root, os.path.realpath(cwd), os.path.realpath(root)]))
     if raw_remote:
-        keys.append(f"remote:{hashlib.sha256(raw_remote.encode()).hexdigest()[:16]}")
+        keys.append(
+            f"remote:{hashlib.sha256(raw_remote.encode('utf-8', errors='surrogatepass')).hexdigest()[:16]}"
+        )
     for key in keys:
         value = data.get(key)
         if isinstance(value, str) and value.strip():
@@ -1683,7 +1685,9 @@ class EvidenceStore:
                 return None
             event_start, event_end = events[0]["id"], events[-1]["id"]
             packet_material = f"{repo.identity}\0{session_id}\0{event_start}\0{event_end}"
-            packet_id = hashlib.sha256(packet_material.encode()).hexdigest()[:32]
+            packet_id = hashlib.sha256(
+                packet_material.encode("utf-8", errors="surrogatepass")
+            ).hexdigest()[:32]
             now = utc_now()
 
             self.conn.execute(

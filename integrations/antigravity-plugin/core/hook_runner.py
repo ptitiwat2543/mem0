@@ -180,7 +180,9 @@ def hand_off_flush(
     material = (
         f"{hook_input.get('cwd', '')}\0{hook_input.get('session_id', '')}\0{reason}"
     )
-    digest = hashlib.sha256(material.encode()).hexdigest()[:24]
+    digest = hashlib.sha256(
+        material.encode("utf-8", errors="surrogatepass")
+    ).hexdigest()[:24]
     handoff_path = pending_dir / f"{digest}-{uuid.uuid4().hex[:8]}.json"
     temporary_path = handoff_path.with_suffix(".tmp")
     temporary_path.write_text(
@@ -239,7 +241,9 @@ def schedule_idle_flush(
     pending_dir = data_dir() / "pending"
     pending_dir.mkdir(parents=True, exist_ok=True)
     material = f"idle\0{hook_input.get('cwd', '')}\0{hook_input.get('session_id', '')}"
-    digest = hashlib.sha256(material.encode()).hexdigest()[:24]
+    digest = hashlib.sha256(
+        material.encode("utf-8", errors="surrogatepass")
+    ).hexdigest()[:24]
     for old in pending_dir.glob(f"idle-{digest}*"):
         old.unlink(missing_ok=True)
     handoff_path = pending_dir / f"idle-{digest}-{uuid.uuid4().hex[:8]}.json"
@@ -260,7 +264,7 @@ def schedule_idle_flush(
 def log_failure(exc: Exception) -> None:
     try:
         log_path = data_dir() / "plugin-errors.log"
-        with log_path.open("a", encoding="utf-8") as handle:
+        with log_path.open("a", encoding="utf-8", errors="replace") as handle:
             handle.write(f"{time.time():.3f} {type(exc).__name__}: {exc}\n")
     except OSError:
         pass
