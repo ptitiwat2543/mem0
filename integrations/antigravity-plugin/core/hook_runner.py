@@ -265,7 +265,9 @@ def log_failure(exc: Exception) -> None:
     try:
         log_path = data_dir() / "plugin-errors.log"
         with log_path.open("a", encoding="utf-8", errors="replace") as handle:
-            handle.write(f"{time.time():.3f} {type(exc).__name__}: {exc}\n")
+            code = getattr(exc, "sqlite_errorname", None)
+            detail = f" [{code}]" if code else ""
+            handle.write(f"{time.time():.3f} {type(exc).__name__}: {exc}{detail}\n")
     except OSError:
         pass
 

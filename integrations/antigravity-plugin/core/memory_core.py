@@ -1358,16 +1358,40 @@ def select_checkpoint_events(
     return events if force else []
 
 
+OPEN_RETRY_SECONDS = 0.5
+# Primary result codes SQLITE_CORRUPT and SQLITE_NOTADB.
+_UNREADABLE_SQLITE_CODES = {11, 26}
+
+
+def _is_unreadable_database(exc: sqlite3.DatabaseError) -> bool:
+    """Tell a damaged file from a lock or I/O error that leaves the data intact."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in _UNREADABLE_SQLITE_CODES
+    # Python 3.10 does not expose the result code.
+    message = str(exc).lower()
+    return "not a database" in message or "malformed" in message
+
+
 class EvidenceStore:
     def __init__(self, path: Path | None = None):
         directory = data_dir() if path is None else path.parent
         directory.mkdir(parents=True, exist_ok=True)
         self.path = path or directory / "evidence.sqlite3"
-        try:
-            self._open()
-        except sqlite3.DatabaseError:
-            self._quarantine()
-            self._open()
+        deadline = time.monotonic() + OPEN_RETRY_SECONDS
+        while True:
+            try:
+                self._open()
+                return
+            except sqlite3.DatabaseError as exc:
+                if time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    continue
+                if not _is_unreadable_database(exc):
+                    raise
+                break
+        self._quarantine()
+        self._open()
 
     def _open(self) -> None:
         self.conn = sqlite3.connect(self.path, timeout=10, factory=_Utf8Connection)

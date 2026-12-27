@@ -20,6 +20,11 @@ from memory_core import (  # noqa: E402
 )
 
 
+# Hooks run under a timeout of a few seconds. Reading more than this per call can
+# hit it before the new offset is stored, and then every later call hits it too.
+MAX_TRANSCRIPT_SCAN_BYTES = 64 * 1024 * 1024
+
+
 def _message_content_text(content: Any) -> str:
     """Return visible text from one Claude transcript message."""
     if isinstance(content, str):
@@ -39,17 +44,26 @@ def _message_content_text(content: Any) -> str:
 def _transcript_rows(
     path: str, offset: int = 0
 ) -> tuple[list[dict[str, Any]], int, bool]:
-    """Parse transcript rows from a byte offset, returning rows, end offset, and whether the offset was honored."""
+    """Parse transcript rows from a byte offset, returning rows, end offset, and whether the offset was honored.
+
+    Reads at most the last MAX_TRANSCRIPT_SCAN_BYTES and skips anything older.
+    """
     if not path:
         return [], 0, False
     rows = []
     try:
         resolved = Path(path).expanduser()
-        if not 0 <= offset <= resolved.stat().st_size:
+        size = resolved.stat().st_size
+        if not 0 <= offset <= size:
             offset = 0
         end = offset
         with resolved.open("rb") as handle:
-            handle.seek(offset)
+            if size - offset > MAX_TRANSCRIPT_SCAN_BYTES:
+                # Start one byte early so a row that begins exactly here is kept.
+                end = size - MAX_TRANSCRIPT_SCAN_BYTES - 1
+                handle.seek(end)
+                end += len(handle.readline())
+            handle.seek(end)
             for line in handle:
                 if not line.endswith(b"\n"):
                     break
@@ -210,6 +224,13 @@ def transcript_extraction_messages(
             start = candidates[-1]
         elif task_notifications:
             start = task_notifications[-1]
+        else:
+            # The hint can name a prompt that is not in the rows, such as a slash
+            # command. Start at the last human prompt instead of the first row.
+            start = max(
+                (index for index, row in enumerate(chain) if _human_prompt_text(row)),
+                default=0,
+            )
 
     tool_uses: dict[str, tuple[str, dict[str, Any]]] = {}
     for row in chain:

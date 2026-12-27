@@ -3736,6 +3736,161 @@ def test_corrupt_database_is_quarantined_and_capture_restarts(isolated_env):
     assert quarantined[0].read_text(encoding="utf-8") == "this is not a sqlite database"
 
 
+def test_transient_open_error_keeps_the_database(isolated_env, monkeypatch):
+    store = memory_core.EvidenceStore()
+    store.record_event(repo(), "s1", "user_prompt", {"text": "Keep me."})
+    store.close()
+    original = memory_core.EvidenceStore._migrate
+    calls = []
+
+    def flaky(self):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("disk I/O error")
+        return original(self)
+
+    monkeypatch.setattr(memory_core.EvidenceStore, "_migrate", flaky)
+    store = memory_core.EvidenceStore()
+    count = store.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    store.close()
+
+    assert count == 1
+    assert len(calls) == 2
+    assert not list(store.path.parent.glob("*.corrupt-*"))
+
+
+def test_persistent_open_error_is_raised_without_discarding_the_database(
+    isolated_env, monkeypatch
+):
+    store = memory_core.EvidenceStore()
+    store.record_event(repo(), "s1", "user_prompt", {"text": "Keep me."})
+    store.close()
+
+    def locked(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(memory_core, "OPEN_RETRY_SECONDS", 0.05)
+    with monkeypatch.context() as patched:
+        patched.setattr(memory_core.EvidenceStore, "_migrate", locked)
+        with pytest.raises(sqlite3.OperationalError):
+            memory_core.EvidenceStore()
+
+    assert not list(store.path.parent.glob("*.corrupt-*"))
+    store = memory_core.EvidenceStore()
+    assert store.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+    store.close()
+
+
+def _exchanges(first: int, last: int) -> list[dict]:
+    entries = []
+    for number in range(first, last + 1):
+        entries.append(
+            {
+                "type": "user",
+                "origin": {"kind": "human"},
+                "message": {"role": "user", "content": f"Question {number}?"},
+            }
+        )
+        entries.append(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"Answer {number}."}],
+                },
+            }
+        )
+    return entries
+
+
+def _stop(store, transcript: Path, message: str) -> dict:
+    with patch.object(memory_core, "resolve_repo", return_value=repo()):
+        transcript_mod.record_stop(
+            store,
+            {
+                "session_id": "s1",
+                "cwd": "/tmp/repo",
+                "transcript_path": str(transcript),
+                "last_assistant_message": message,
+            },
+        )
+    return store.latest_event_payload(repo().identity, "s1", "assistant_stop")
+
+
+def test_first_stop_on_a_huge_transcript_reads_only_its_tail(
+    isolated_env, tmp_path, monkeypatch
+):
+    transcript = tmp_path / "session.jsonl"
+    _write_transcript(transcript, "s1", _exchanges(1, 200))
+    monkeypatch.setattr(transcript_mod, "MAX_TRANSCRIPT_SCAN_BYTES", 2000)
+    store = memory_core.EvidenceStore()
+
+    payload = _stop(store, transcript, "Answer 200.")
+    store.close()
+
+    contents = [item["content"] for item in payload["transcript_messages"]]
+    assert contents == ["Question 200?", "Main Claude response:\nAnswer 200."]
+    assert payload["transcript_offset"] == transcript.stat().st_size
+
+
+def test_first_stop_without_a_matching_prompt_does_not_resend_old_exchanges(
+    isolated_env, tmp_path, monkeypatch
+):
+    transcript = tmp_path / "session.jsonl"
+    _write_transcript(transcript, "s1", _exchanges(1, 200))
+    monkeypatch.setattr(transcript_mod, "MAX_TRANSCRIPT_SCAN_BYTES", 2000)
+    store = memory_core.EvidenceStore()
+    store.record_event(repo(), "s1", "user_prompt", {"text": "/some-command"})
+
+    payload = _stop(store, transcript, "Answer 200.")
+    store.close()
+
+    contents = [item["content"] for item in payload["transcript_messages"]]
+    assert contents == ["Question 200?", "Main Claude response:\nAnswer 200."]
+
+
+def test_unread_backlog_beyond_the_scan_limit_still_advances(
+    isolated_env, tmp_path, monkeypatch
+):
+    transcript = tmp_path / "session.jsonl"
+    _write_transcript(transcript, "s1", _exchanges(1, 1))
+    store = memory_core.EvidenceStore()
+    _stop(store, transcript, "Answer 1.")
+
+    _write_transcript(transcript, "s1", _exchanges(1, 200))
+    monkeypatch.setattr(transcript_mod, "MAX_TRANSCRIPT_SCAN_BYTES", 2000)
+    payload = _stop(store, transcript, "Answer 200.")
+
+    contents = [item["content"] for item in payload["transcript_messages"]]
+    assert contents[-2:] == ["Question 200?", "Main Claude response:\nAnswer 200."]
+    assert "Question 199?" in contents
+    assert "Question 2?" not in contents
+    assert payload["transcript_offset"] == transcript.stat().st_size
+
+    _write_transcript(transcript, "s1", _exchanges(1, 201))
+    payload = _stop(store, transcript, "Answer 201.")
+    store.close()
+    contents = [item["content"] for item in payload["transcript_messages"]]
+    assert contents == ["Question 201?", "Main Claude response:\nAnswer 201."]
+
+
+def test_scan_limit_keeps_the_row_that_starts_exactly_at_the_limit(
+    tmp_path, monkeypatch
+):
+    transcript = tmp_path / "session.jsonl"
+    _write_transcript(transcript, "s1", _exchanges(1, 3))
+    lines = transcript.read_bytes().splitlines(keepends=True)
+    monkeypatch.setattr(
+        transcript_mod, "MAX_TRANSCRIPT_SCAN_BYTES", len(lines[-1]) + len(lines[-2])
+    )
+
+    rows, end, resumed = transcript_mod._transcript_rows(str(transcript))
+
+    assert [row["uuid"] for row in rows] == ["entry-5", "entry-6"]
+    assert end == transcript.stat().st_size
+    assert resumed is False
+
+
 def test_stale_cached_api_key_is_cleared_when_config_is_removed(
     isolated_env, monkeypatch
 ):
