@@ -3909,6 +3909,51 @@ def test_scan_limit_keeps_the_row_that_starts_exactly_at_the_limit(
     assert resumed is False
 
 
+@pytest.mark.parametrize(
+    ("reason", "arriving", "sent"),
+    [
+        ("pre-compact", ["session_start"], 1),
+        ("pre-compact", ["tool_result", "session_start"], 1),
+        ("pre-compact", ["tool_failure", "session_start"], 1),
+        ("pre-compact", ["tool_result"], 1),
+        ("pre-compact", ["user_prompt", "tool_result", "assistant_stop"], 2),
+        ("session-end", ["tool_result"], 2),
+    ],
+)
+def test_late_tool_rows_do_not_make_a_flush_send_the_running_exchange(
+    isolated_env, monkeypatch, reason, arriving, sent
+):
+    """Tool hooks run in the background, so their rows can land after a flush was prepared."""
+    monkeypatch.setenv("MEM0_API_KEY", "m0-test-key")
+    store = memory_core.EvidenceStore()
+    _record_complete_session(store)
+    pending = [*arriving]
+    posted = []
+
+    def request(url, key, body, timeout):
+        posted.append(body)
+        return {"event_id": f"event-{len(posted)}"}, 100, 20
+
+    def wait(api_url, key, event_id):
+        while pending:
+            kind = pending.pop(0)
+            payload = {"tool": "Edit", "path": "late.py", "repo_path": "late.py"}
+            store.record_event(
+                repo(), "s1", kind, payload if kind.startswith("tool") else {"text": kind}
+            )
+        return "SUCCEEDED", 30, 1
+
+    with (
+        patch.object(memory_core, "resolve_repo", return_value=repo()),
+        patch.object(memory_core, "_request_json", side_effect=request),
+        patch.object(memory_core, "_wait_for_event", side_effect=wait),
+    ):
+        memory_core.flush_session(store, {"session_id": "s1", "cwd": "/tmp/repo"}, reason)
+
+    assert len(posted) == sent
+    assert store.has_unflushed_events(repo().identity, "s1") is (sent == 1)
+
+
 def test_stale_cached_api_key_is_cleared_when_config_is_removed(
     isolated_env, monkeypatch
 ):

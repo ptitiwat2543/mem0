@@ -1794,16 +1794,27 @@ class EvidenceStore:
             is not None
         )
 
-    def unflushed_starts_with_session_start(
-        self, repo_id: str, session_id: str
+    def should_flush_remaining(
+        self, repo_id: str, session_id: str, reason: str
     ) -> bool:
+        """Whether a flush that just finished should also send the rows that are left.
+
+        Hosts can run tool hooks in the background, so a tool row may land after the
+        flush was prepared. Such rows belong to the running exchange and wait for its
+        Stop. Only the end of the session has no later Stop to send them.
+        """
         row = self.conn.execute(
             """SELECT kind FROM events
                WHERE repo_id = ? AND session_id = ? AND flush_id IS NULL
+                 AND kind NOT IN ('tool_result', 'tool_failure')
                ORDER BY id LIMIT 1""",
             (repo_id, session_id),
         ).fetchone()
-        return bool(row and row["kind"] == "session_start")
+        if row is None:
+            return reason == "session-end" and self.has_unflushed_events(repo_id, session_id)
+        if row["kind"] == "session_start":
+            return False
+        return reason != "periodic" or self.checkpoint_due(repo_id, session_id)
 
     def update_flush(self, packet_id: str, **fields: Any) -> None:
         allowed = {"status", "episode_event_id", "semantic_event_id", "error"}
@@ -2914,16 +2925,7 @@ def flush_session(
                 effective_reason = str(
                     (store.flush_record(packet_id) or {}).get("reason") or reason
                 )
-                if (
-                    store.has_unflushed_events(repo.identity, session_id)
-                    and not store.unflushed_starts_with_session_start(
-                        repo.identity, session_id
-                    )
-                    and (
-                        effective_reason != "periodic"
-                        or store.checkpoint_due(repo.identity, session_id)
-                    )
-                ):
+                if store.should_flush_remaining(repo.identity, session_id, effective_reason):
                     return flush_session(store, hook_input, effective_reason)
                 return {
                     "status": "semantic-succeeded",
@@ -3083,16 +3085,7 @@ def flush_session(
         effective_reason = str(
             (store.flush_record(packet_id) or {}).get("reason") or reason
         )
-        if (
-            store.has_unflushed_events(repo.identity, session_id)
-            and not store.unflushed_starts_with_session_start(
-                repo.identity, session_id
-            )
-            and (
-                effective_reason != "periodic"
-                or store.checkpoint_due(repo.identity, session_id)
-            )
-        ):
+        if store.should_flush_remaining(repo.identity, session_id, effective_reason):
             return flush_session(store, hook_input, effective_reason)
         return {
             "status": "semantic-succeeded",
