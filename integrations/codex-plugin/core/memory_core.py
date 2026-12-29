@@ -971,6 +971,11 @@ def _resolve_git_metadata_fast(real_cwd: str) -> tuple[str, str, str, str] | Non
     return toplevel, remote, branch, head
 
 
+# urlsplit and urlunsplit return such a URL unchanged. Skipping them keeps
+# urllib.parse out of the hooks that run on every tool call.
+_PLAIN_REMOTE = re.compile(r"https?://[a-z0-9.-]+(?:/[A-Za-z0-9._~/-]*)?")
+
+
 def _normalize_remote(remote: str) -> str:
     remote = remote.strip()
     if remote.startswith("git@") and ":" in remote:
@@ -978,7 +983,7 @@ def _normalize_remote(remote: str) -> str:
         remote = f"https://{host_path}"
     if remote.endswith(".git"):
         remote = remote[:-4]
-    if "://" in remote:
+    if "://" in remote and not _PLAIN_REMOTE.fullmatch(remote):
         from urllib import parse as urllib_parse
 
         parsed = urllib_parse.urlsplit(remote)

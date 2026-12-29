@@ -3509,6 +3509,24 @@ def test_user_id_falls_back_to_the_windows_account_name(monkeypatch):
     assert memory_core.user_id() == "posix-account"
 
 
+def test_transcript_rows_skip_records_without_a_uuid_but_count_their_bytes(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    lines = [
+        '{"type": "api-request-blob", "body": "x"}',
+        '{"type": "user", "uuid": "entry-1", "sessionId": "s1"}',
+        '{"type": "mode", "note": "mentions \\"uuid\\" only in text"}',
+        '{"type": "mode", "uuid": ""}',
+        '{"uuid": broken',
+        '{"type":"assistant","uuid":"entry-2","sessionId":"s1"}',
+    ]
+    transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    rows, end, _ = transcript_mod._transcript_rows(str(transcript))
+
+    assert [row["uuid"] for row in rows] == ["entry-1", "entry-2"]
+    assert end == transcript.stat().st_size
+
+
 def test_transcript_rows_resume_from_a_byte_offset(tmp_path):
     transcript = tmp_path / "session.jsonl"
     _write_transcript(

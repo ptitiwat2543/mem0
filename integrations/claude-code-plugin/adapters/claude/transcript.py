@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 import json
 import re
 import sys
@@ -68,6 +67,9 @@ def _transcript_rows(
                 if not line.endswith(b"\n"):
                     break
                 end += len(line)
+                # Rows without a uuid are dropped below; do not parse them first.
+                if b'"uuid"' not in line:
+                    continue
                 try:
                     row = json.loads(line.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
@@ -136,7 +138,11 @@ def _human_prompt_text(row: dict[str, Any]) -> str:
 
 def _xml_value(text: str, tag: str) -> str:
     match = re.search(fr"<{tag}>(.*?)</{tag}>", text, re.DOTALL)
-    return html.unescape(match.group(1).strip()) if match else ""
+    if not match:
+        return ""
+    import html
+
+    return html.unescape(match.group(1).strip())
 
 
 def _agent_assignment(tool_input: dict[str, Any]) -> str:

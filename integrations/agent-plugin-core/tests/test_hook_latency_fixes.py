@@ -15,6 +15,7 @@ from unittest import mock
 
 CORE_DIR = pathlib.Path(__file__).resolve().parents[1] / "python"
 CODEX_HOOKS = pathlib.Path(__file__).resolve().parents[2] / "codex-plugin" / "hooks" / "hooks.json"
+CLAUDE_HOOKS = pathlib.Path(__file__).resolve().parents[2] / "claude-code-plugin" / "hooks" / "hooks.json"
 if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
@@ -630,6 +631,48 @@ class HookLatencyFixesTest(unittest.TestCase):
         with mock.patch.object(sys, "stdin", raw_stdin):
             parsed = hook_runner.read_hook_input()
         self.assertEqual(parsed["prompt"], "\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35\ufffd")
+
+    def test_plain_remote_shortcut_matches_urllib_result(self) -> None:
+        never = mock.Mock()
+        never.fullmatch.return_value = None
+        hosts = ("github.com", "GitHub.com", "git.example-1.co:8443", "user:token@github.com", "[::1]", "")
+        paths = (
+            "", "/", "/a/b", "/a/b/", "/a/b.git", "/a//b", "//a/b", "/A/B.C_d~e-f", "/a/b?q=1", "/a/b?",
+            "/a/b#f", "/a/b#", "/a%20b", "/a b", "/a;b", "/a/../b", "/a\nb", "/\u00e9",
+        )
+        remotes = [f"{scheme}://{host}{path}" for scheme in ("https", "http", "HTTPS", "ssh", "file") for host in hosts for path in paths]
+        remotes += ["", "git@github.com:a/b.git", "git@GitHub.com:a/b", " https://github.com/a/b.git ", "/srv/repo.git", "C:/repo"]
+        for remote in remotes:
+            with self.subTest(remote=remote):
+                actual = memory_core._normalize_remote(remote)
+                with mock.patch.object(memory_core, "_PLAIN_REMOTE", never):
+                    self.assertEqual(actual, memory_core._normalize_remote(remote))
+
+    def test_recording_a_tool_does_not_load_urllib_parse(self) -> None:
+        repo_dir = self.tmp / "lazy-parse"
+        _init_git_repo(repo_dir)
+        _commit_file(repo_dir, "a.txt", "hello\n", "init")
+        script = (
+            "import sys; "
+            f"sys.path.insert(0, {str(CORE_DIR)!r}); "
+            "import hook_runner, memory_core; "
+            "store = memory_core.EvidenceStore(); "
+            f"memory_core.record_tool(store, {{'session_id': 's1', 'cwd': {str(repo_dir)!r}, 'tool_name': 'Bash'}}); "
+            "store.close(); "
+            f"print(memory_core.resolve_repo({str(repo_dir)!r}).identity, 'urllib.parse' in sys.modules)"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True, env=os.environ.copy())
+        self.assertEqual(proc.stdout.split(), ["https://github.com/example/demo", "False"])
+
+    def test_claude_hooks_start_without_a_shell_and_only_tool_hooks_are_async(self) -> None:
+        hooks = json.loads(CLAUDE_HOOKS.read_text(encoding="utf-8"))["hooks"]
+        for event, groups in hooks.items():
+            for handler in (handler for group in groups for handler in group["hooks"]):
+                self.assertEqual(handler["command"], "python3", event)
+                self.assertEqual(handler["args"][0], "${CLAUDE_PLUGIN_ROOT}/adapters/claude/hook.py", event)
+                self.assertEqual(handler["args"][-2:], ["--plugin-data-dir", "${CLAUDE_PLUGIN_DATA}"], event)
+                # Stop, PreCompact and SessionEnd write what the next step reads, so they have to finish first.
+                self.assertIs(handler.get("async", False), event in {"PostToolUse", "PostToolUseFailure"}, event)
 
     def test_codex_hooks_json_async_and_sync_boundaries(self) -> None:
         data = json.loads(CODEX_HOOKS.read_text(encoding="utf-8"))

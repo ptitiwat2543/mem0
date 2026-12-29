@@ -22,7 +22,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import platform
 import subprocess
 import sys
 import time
@@ -503,6 +502,9 @@ def record(
     if not is_enabled():
         return
     try:
+        # Loaded here because hooks that record nothing should not pay for it.
+        import platform
+
         spool = _spool_path()
         try:
             if spool.stat().st_size > SPOOL_LIMIT_BYTES:
